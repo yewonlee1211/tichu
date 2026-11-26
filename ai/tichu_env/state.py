@@ -65,6 +65,16 @@ def deal_new_round(rng: random.Random | None = None) -> GameState:
     rng = rng if rng is not None else random.Random()
     deck = list(create_deck())
     rng.shuffle(deck)
+    return deal_from_deck(deck)
+
+
+def deal_from_deck(deck: Sequence[Card]) -> GameState:
+    """Deals an already-ordered 56-card deck the same way `deal_new_round`
+    deals its shuffled one (seat i gets deck[14i:14i+8] now and
+    deck[14i+8:14i+14] after the large-Tichu decisions), so a stored deck
+    replays the exact same round -- e.g. `eval.duplicate`'s fixed deal sets."""
+    if len(deck) != len(create_deck()) or set(deck) != set(create_deck()):
+        raise ValueError("deck must be a permutation of the full 56-card deck")
     initial_hands = tuple(tuple(deck[i * 14 : i * 14 + 8]) for i in range(NUM_PLAYERS))
     final_cards = tuple(tuple(deck[i * 14 + 8 : i * 14 + 14]) for i in range(NUM_PLAYERS))
     return GameState(

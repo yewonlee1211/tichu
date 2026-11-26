@@ -234,15 +234,23 @@ def _main() -> None:
     )
     parser.add_argument("--checkpoint-dir", type=Path, default=DEFAULT_CHECKPOINT_DIR)
     parser.add_argument(
-        "--games", type=int, default=100, help="Number of rounds (--mode round) or whole matches (--mode match)."
+        "--games",
+        type=int,
+        default=100,
+        help="Number of rounds (--mode round), whole matches (--mode match), or deals (--mode duplicate).",
     )
     parser.add_argument(
         "--mode",
-        choices=("round", "match"),
+        choices=("round", "match", "duplicate"),
         default="round",
-        help="'round': per-round win rate; 'match': whole matches to --target-score, match win rate.",
+        help=(
+            "'round': per-round win rate; 'match': whole matches to --target-score, match win rate; "
+            "'duplicate': the first --games deals of --deal-file, each played from both seat pairs, ADP."
+        ),
     )
     parser.add_argument("--target-score", type=int, default=DEFAULT_TARGET_SCORE, help="Match target (--mode match).")
+    parser.add_argument("--deal-file", type=Path, default=None, help="Deal set (--mode duplicate); default deals/duplicate_v1.txt.")
+    parser.add_argument("--csv-out", type=Path, default=None, help="Per-deal results CSV (--mode duplicate).")
     parser.add_argument("--stochastic", action="store_true", help="Sample actions instead of playing the argmax move.")
     parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
@@ -253,6 +261,21 @@ def _main() -> None:
     team_b_chooser = _resolve_opponent_chooser(
         args.opponent, args.checkpoint_dir, deterministic=not args.stochastic
     )
+
+    if args.mode == "duplicate":
+        from eval.duplicate import DEFAULT_DEAL_FILE, read_deal_set, run_duplicate_arena, write_duplicate_csv
+
+        decks = read_deal_set(args.deal_file if args.deal_file is not None else DEFAULT_DEAL_FILE)
+        if not 0 < args.games <= len(decks):
+            parser.error(f"--games must be between 1 and the deal file's {len(decks)} deals")
+        dup_result = run_duplicate_arena(team_a_chooser, team_b_chooser, decks[: args.games])
+        if args.csv_out is not None:
+            write_duplicate_csv(args.csv_out, dup_result)
+        print(
+            f"{args.games} deals ({2 * args.games} rounds, duplicate): A ADP {dup_result.adp:+.2f} "
+            f"(std(dup) {dup_result.std_dup:.2f}, stderr {dup_result.stderr:.2f})"
+        )
+        return
 
     rng = random.Random(args.seed) if args.seed is not None else None
     if args.mode == "match":

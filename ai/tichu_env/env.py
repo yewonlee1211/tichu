@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, replace
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 
@@ -19,6 +19,7 @@ from tichu_env.state import (
     Phase,
     decide_large_tichu,
     decide_tichu,
+    deal_from_deck,
     deal_new_round,
     exchange_cards,
     is_awaiting_tichu_decision,
@@ -81,8 +82,11 @@ class TichuEnv:
     def done(self) -> bool:
         return self.state.phase is Phase.ROUND_OVER
 
-    def reset(self, team_scores: tuple[int, int] = (0, 0)) -> StepResult:
-        state = replace(deal_new_round(self._rng), team_scores=team_scores, target_score=self._target_score)
+    def reset(self, team_scores: tuple[int, int] = (0, 0), deck: Sequence[Card] | None = None) -> StepResult:
+        """Starts a new round. `deck`, when given, is dealt as-is via
+        `deal_from_deck` instead of shuffling with this env's rng."""
+        dealt = deal_from_deck(deck) if deck is not None else deal_new_round(self._rng)
+        state = replace(dealt, team_scores=team_scores, target_score=self._target_score)
         self._state = self._auto_resolve_calls(state)
         return self._observe_current(reward=0.0, done=False, info={})
 

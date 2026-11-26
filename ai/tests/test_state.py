@@ -2,13 +2,14 @@ import random
 
 import pytest
 
-from tichu_env.cards import SPECIAL_RANKS, Card, Rank, Suit
+from tichu_env.cards import SPECIAL_RANKS, Card, Rank, Suit, create_deck, shuffled_deck
 from tichu_env.combinations import ComboType, identify_combo
 from tichu_env.state import (
     NUM_PLAYERS,
     GameState,
     Phase,
     call_tichu,
+    deal_from_deck,
     deal_new_round,
     decide_large_tichu,
     decide_tichu,
@@ -64,6 +65,21 @@ def test_deal_new_round_gives_8_cards_and_holds_6_in_reserve():
     all_cards = [c for hand in state.hands for c in hand] + [c for reserve in state.pending_final_cards for c in reserve]
     assert len(all_cards) == 56
     assert len(set(all_cards)) == 56
+
+
+def test_deal_from_deck_reproduces_deal_new_round_for_the_same_shuffled_deck():
+    deck = shuffled_deck(random.Random(9))
+
+    assert deal_from_deck(deck) == deal_new_round(random.Random(9))
+
+
+def test_deal_from_deck_rejects_a_deck_that_is_not_a_full_56_card_permutation():
+    deck = list(create_deck())
+
+    with pytest.raises(ValueError):
+        deal_from_deck(deck[:-1])
+    with pytest.raises(ValueError):
+        deal_from_deck(deck[:-1] + [deck[0]])
 
 
 def test_large_tichu_decisions_deal_final_6_once_everyone_has_decided():

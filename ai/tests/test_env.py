@@ -3,6 +3,7 @@ import random
 import pytest
 
 from agents.advanced_heuristic import AdvancedHeuristicAgent
+from tichu_env.cards import shuffled_deck
 from tichu_env.env import TichuEnv
 from tichu_env.state import NUM_PLAYERS, Phase, deal_new_round
 
@@ -139,6 +140,15 @@ def test_reset_carries_the_configured_target_and_starting_scores_into_the_state(
 
     assert result.state.team_scores == (120, 340)
     assert result.state.target_score == 500
+
+
+def test_reset_with_an_explicit_deck_deals_that_deck_regardless_of_the_env_rng():
+    deck = shuffled_deck(random.Random(12))
+
+    first = TichuEnv(rng=random.Random(1)).reset(deck=deck)
+    second = TichuEnv(rng=random.Random(2)).reset(deck=deck)
+
+    assert first.state == second.state
 
 
 def test_env_rejects_a_non_positive_target_score():
