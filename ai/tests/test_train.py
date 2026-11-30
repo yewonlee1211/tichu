@@ -967,6 +967,108 @@ def test_sample_pool_mix_opponent_can_draw_a_policy_opponent_once_the_pool_is_no
     assert seen_types <= {HeuristicOpponentAdapter, AdvancedHeuristicAgent, PolicyOpponent}
 
 
+def test_sample_tiered_pool_opponent_always_mirrors_self_while_the_pool_is_empty():
+    pool = OpponentPool()
+    rng = random.Random(0)
+
+    draws = [train_module._sample_tiered_pool_opponent(pool, rng) for _ in range(30)]
+
+    assert draws == [None] * 30  # None = team1 is the live network itself (mirror game)
+
+
+def test_sample_tiered_pool_opponent_splits_games_half_self_half_past_pool_with_no_heuristics():
+    pool = OpponentPool()
+    for _ in range(5):
+        pool.add(_small_network())
+    rng = random.Random(3)
+
+    draws = [train_module._sample_tiered_pool_opponent(pool, rng) for _ in range(4000)]
+    self_share = sum(d is None for d in draws) / len(draws)
+
+    assert self_share == pytest.approx(0.5, abs=0.03)
+    assert {type(d) for d in draws if d is not None} == {PolicyOpponent}
+
+
+def test_train_uses_the_tiered_sampler_when_opponent_pool_mode_is_tiered(tmp_path: Path, monkeypatch):
+    calls = []
+    real_sampler = train_module._sample_tiered_pool_opponent
+
+    def spy(pool, rng):
+        calls.append(pool)
+        return real_sampler(pool, rng)
+
+    monkeypatch.setattr(train_module, "_sample_tiered_pool_opponent", spy)
+    monkeypatch.setattr(
+        train_module,
+        "_sample_pool_mix_opponent",
+        lambda pool, rng: pytest.fail("legacy sampler must not be used in tiered mode"),
+    )
+    pool = OpponentPool()
+    pool.add(_small_network())
+
+    train(
+        _small_network(),
+        iterations=1,
+        games_per_iteration=3,
+        opponent_pool=pool,
+        opponent_pool_mode="tiered",
+        rng=random.Random(18),
+        checkpoint_dir=tmp_path / "checkpoints",
+        checkpoint_every=100,
+        metrics_path=tmp_path / "metrics.csv",
+    )
+
+    assert len(calls) == 3  # once per game
+    assert all(p is pool for p in calls)
+
+
+def test_train_rejects_an_unknown_opponent_pool_mode(tmp_path: Path):
+    with pytest.raises(ValueError):
+        train(
+            _small_network(),
+            iterations=1,
+            games_per_iteration=1,
+            opponent_pool=OpponentPool(),
+            opponent_pool_mode="bogus",
+            rng=random.Random(19),
+            checkpoint_dir=tmp_path / "checkpoints",
+            checkpoint_every=100,
+            metrics_path=tmp_path / "metrics.csv",
+        )
+
+
+def test_resuming_restores_the_opponent_pool_from_checkpoints_up_to_the_resumed_iteration(tmp_path: Path):
+    checkpoint_dir = tmp_path / "checkpoints"
+    common = dict(
+        games_per_iteration=2,
+        checkpoint_dir=checkpoint_dir,
+        checkpoint_every=2,
+        metrics_path=tmp_path / "metrics.csv",
+    )
+    train(_small_network(), iterations=4, opponent_pool=OpponentPool(), rng=random.Random(20), **common)
+    # A stale later checkpoint (e.g. left over from an earlier, longer run) must not leak in.
+    torch.save(_small_network().state_dict(), checkpoint_dir / "checkpoint_8.pt")
+
+    seeded = _small_network()
+    restored_pool = OpponentPool()
+    restored_pool.add(seeded)
+    train(
+        _small_network(),
+        iterations=6,
+        opponent_pool=restored_pool,
+        rng=random.Random(20),
+        resume_from=checkpoint_dir / "training_state_4.pt",
+        **common,
+    )
+
+    # 1 pre-seeded + checkpoint_2, checkpoint_4 restored + checkpoint_6 added during the resumed run
+    assert len(restored_pool) == 4
+    expected_restored = torch.load(checkpoint_dir / "checkpoint_2.pt", weights_only=True)
+    second = restored_pool.snapshot_at(1)
+    for name, tensor in second.state_dict().items():
+        assert torch.equal(tensor, expected_restored[name])
+
+
 def test_train_forwards_an_opponent_factory_when_opponent_pool_is_set(tmp_path: Path, monkeypatch):
     seen_factories = []
     real_generate = train_module.generate_self_play_games
@@ -1059,6 +1161,66 @@ def test_cli_opponent_pool_flag_runs_to_completion(tmp_path: Path, monkeypatch):
     train_module._main()
 
     assert (checkpoint_dir / "checkpoint_1.pt").exists()
+
+
+def test_cli_opponent_pool_mode_tiered_is_forwarded_to_train(tmp_path: Path, monkeypatch):
+    checkpoint_dir = tmp_path / "checkpoints"
+    seen_modes = []
+    real_train = train_module.train
+
+    def spy(*args, **kwargs):
+        seen_modes.append(kwargs.get("opponent_pool_mode"))
+        return real_train(*args, **kwargs)
+
+    monkeypatch.setattr(train_module, "train", spy)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train.py",
+            "--iterations",
+            "1",
+            "--games-per-iteration",
+            "2",
+            "--checkpoint-dir",
+            str(checkpoint_dir),
+            "--metrics-path",
+            str(checkpoint_dir / "metrics.csv"),
+            "--seed",
+            "21",
+            "--opponent-pool",
+            "--opponent-pool-mode",
+            "tiered",
+        ],
+    )
+
+    train_module._main()
+
+    assert seen_modes == ["tiered"]
+    assert (checkpoint_dir / "checkpoint_1.pt").exists()
+
+
+def test_cli_opponent_pool_mode_defaults_to_legacy(tmp_path: Path, monkeypatch):
+    checkpoint_dir = tmp_path / "checkpoints"
+    seen_modes = []
+    stub_metrics = train_module.IterationMetrics(
+        iteration=1, games=1, mean_return=0.0, policy_loss=0.0, value_loss=0.0, mean_entropy=0.0, learning_rate=0.0
+    )
+
+    def stub_train(*args, **kwargs):
+        seen_modes.append(kwargs["opponent_pool_mode"])
+        return [stub_metrics]
+
+    monkeypatch.setattr(train_module, "train", stub_train)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train.py", "--checkpoint-dir", str(checkpoint_dir), "--opponent-pool"],
+    )
+
+    train_module._main()
+
+    assert seen_modes == ["legacy"]
 
 
 def test_cli_opponent_pool_seed_preloads_the_pool_before_training_starts(tmp_path: Path, monkeypatch):

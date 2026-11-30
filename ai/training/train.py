@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import csv
 import os
 import random
@@ -371,6 +372,46 @@ def _sample_pool_mix_opponent(opponent_pool: OpponentPool, rng: random.Random) -
     return rng.choice(choices)()
 
 
+TIERED_SELF_SHARE = 0.5
+"""Share of tiered-mode games where team1 is the live network itself (a mirror game);
+the rest draw a past snapshot via `OpponentPool.sample_tiered`."""
+
+OPPONENT_POOL_MODES = ("legacy", "tiered")
+
+
+def _sample_tiered_pool_opponent(opponent_pool: OpponentPool, rng: random.Random) -> PolicyOpponent | None:
+    """Picks one game's team1 opponent in tiered mode: `None` (= the live, current
+    network plays team1 too, i.e. an ordinary mirror game whose 4 seats all feed the
+    loss) with probability `TIERED_SELF_SHARE`, otherwise a past snapshot drawn by
+    tier (recent/middle/early, see `OpponentPool.sample_tiered`). No heuristic agents
+    -- those stay evaluation-only. While the pool is still empty every game is a
+    mirror game."""
+    if len(opponent_pool) == 0 or rng.random() < TIERED_SELF_SHARE:
+        return None
+    return PolicyOpponent(opponent_pool.sample_tiered(rng), rng)
+
+
+def _restore_opponent_pool(
+    opponent_pool: OpponentPool, network: TichuPolicyValueNet, checkpoint_dir: Path, up_to_iteration: int
+) -> None:
+    """On resume, re-adds (oldest first) every `checkpoint_<n>.pt` in `checkpoint_dir`
+    with n <= `up_to_iteration` -- the snapshots the interrupted run had added to its
+    in-memory pool, which isn't part of `training_state_*.pt`. Later-numbered files
+    (e.g. left over from an earlier, longer run in the same directory) are ignored."""
+    numbered: list[tuple[int, Path]] = []
+    for path in checkpoint_dir.glob("checkpoint_*.pt"):
+        try:
+            iteration = int(path.stem.removeprefix("checkpoint_"))
+        except ValueError:
+            continue
+        if iteration <= up_to_iteration:
+            numbered.append((iteration, path))
+    for _, path in sorted(numbered):
+        snapshot = copy.deepcopy(network)
+        snapshot.load_state_dict(torch.load(path, weights_only=True))
+        opponent_pool.add(snapshot)
+
+
 def train(
     network: TichuPolicyValueNet,
     iterations: int,
@@ -381,6 +422,7 @@ def train(
     lr_min: float | None = None,
     opponent: object | None = None,
     opponent_pool: OpponentPool | None = None,
+    opponent_pool_mode: str = "legacy",
     ppo_epochs: int | None = None,
     clip_epsilon: float = DEFAULT_CLIP_EPSILON,
     self_play_workers: int = 1,
@@ -430,6 +472,14 @@ def train(
     course of a run; callers can also pre-seed it before calling `train` (e.g. with
     checkpoints from an earlier phase of the same experiment).
 
+    `opponent_pool_mode` picks how team1 is drawn when `opponent_pool` is set:
+    `"legacy"` (the default) is the equal-weight pool/heuristic mix above;
+    `"tiered"` (v4.1) is the live network itself 50% of games and a past snapshot
+    the other 50%, drawn by recency tier with no heuristic agents (see
+    `_sample_tiered_pool_opponent`). On resume, either mode re-adds the run's own
+    earlier `checkpoint_*.pt` files to `opponent_pool` (see `_restore_opponent_pool`),
+    since the pool itself isn't part of `training_state_*.pt`.
+
     `ppo_epochs`, if set, switches the update rule from single-step REINFORCE to
     PPO (see `compute_ppo_loss`): each iteration's episodes are generated once as
     usual, but then reused for `ppo_epochs` successive gradient steps (each a fresh
@@ -472,6 +522,9 @@ def train(
         raise ValueError("match_win_weight must be non-negative")
     if not 0.0 < match_discount <= 1.0:
         raise ValueError("match_discount must be within (0, 1]")
+    if opponent_pool_mode not in OPPONENT_POOL_MODES:
+        raise ValueError(f"opponent_pool_mode must be one of {OPPONENT_POOL_MODES}, got {opponent_pool_mode!r}")
+    pool_sampler = _sample_tiered_pool_opponent if opponent_pool_mode == "tiered" else _sample_pool_mix_opponent
     rng = rng if rng is not None else random.Random()
 
     resumed_state = None
@@ -496,6 +549,8 @@ def train(
                 f"resume_from ({resume_from}) is already at iteration {resumed_state['iteration']}, "
                 f"which is not before the requested iterations={iterations}"
             )
+        if opponent_pool is not None:
+            _restore_opponent_pool(opponent_pool, network, checkpoint_dir, resumed_state["iteration"])
 
     optimizer = optim.Adam(network.parameters(), lr=learning_rate)
     if resumed_state is not None:
@@ -536,6 +591,7 @@ def train(
             entropy_coef=entropy_coef,
             opponent=opponent,
             opponent_pool=opponent_pool,
+            pool_sampler=pool_sampler,
             ppo_epochs=ppo_epochs,
             clip_epsilon=clip_epsilon,
             self_play_workers=self_play_workers,
@@ -564,6 +620,7 @@ def _run_training_loop(
     entropy_coef: float,
     opponent: object | None,
     opponent_pool: OpponentPool | None,
+    pool_sampler: Callable[[OpponentPool, random.Random], object | None],
     ppo_epochs: int | None,
     clip_epsilon: float,
     self_play_workers: int,
@@ -590,7 +647,7 @@ def _run_training_loop(
         for iteration in range(start_iteration, iterations + 1):
             current_lr = optimizer.param_groups[0]["lr"]
             opponent_factory = (
-                (lambda: _sample_pool_mix_opponent(opponent_pool, rng)) if opponent_pool is not None else None
+                (lambda: pool_sampler(opponent_pool, rng)) if opponent_pool is not None else None
             )
             if self_play_workers <= 1:
                 episodes = generate_self_play_games(
@@ -698,9 +755,9 @@ def _main() -> None:
         "--opponent-pool",
         action="store_true",
         help=(
-            "Draw team1's seats each game from an equal-weight mix of past-checkpoint "
-            "snapshots, HeuristicAgent, and AdvancedHeuristicAgent, instead of a single "
-            "fixed opponent. Mutually exclusive with --heuristic-opponent."
+            "Draw team1's seats each game from a pool of past-checkpoint snapshots "
+            "(mixed per --opponent-pool-mode) instead of a single fixed opponent. "
+            "Mutually exclusive with --heuristic-opponent."
         ),
     )
     parser.add_argument(
@@ -711,10 +768,12 @@ def _main() -> None:
         help="checkpoint_*.pt file(s) to pre-load into the opponent pool before training starts.",
     )
     parser.add_argument(
-        "--opponent-pool-max-size",
-        type=int,
-        default=None,
-        help="Cap on the opponent pool's size; oldest snapshots are evicted first once exceeded.",
+        "--opponent-pool-mode",
+        choices=OPPONENT_POOL_MODES,
+        default="legacy",
+        help="With --opponent-pool: 'legacy' = equal mix of pool snapshot / HeuristicAgent / "
+        "AdvancedHeuristicAgent; 'tiered' = live self 50%% + past pool 50%% "
+        "(recent 3 snapshots 25%%, middle 15%%, early 10%%), no heuristics.",
     )
     parser.add_argument(
         "--ppo-epochs",
@@ -814,7 +873,7 @@ def _main() -> None:
     opponent = AdvancedHeuristicAgent() if args.heuristic_opponent else None
     opponent_pool = None
     if args.opponent_pool:
-        opponent_pool = OpponentPool(max_size=args.opponent_pool_max_size)
+        opponent_pool = OpponentPool()
         for seed_checkpoint in args.opponent_pool_seed:
             seed_network = TichuPolicyValueNet()
             seed_network.load_state_dict(torch.load(seed_checkpoint, weights_only=True))
@@ -834,6 +893,7 @@ def _main() -> None:
         lr_min=args.lr_min,
         opponent=opponent,
         opponent_pool=opponent_pool,
+        opponent_pool_mode=args.opponent_pool_mode,
         ppo_epochs=args.ppo_epochs,
         clip_epsilon=args.clip_epsilon,
         self_play_workers=args.self_play_workers,
