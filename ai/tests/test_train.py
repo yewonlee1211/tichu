@@ -993,9 +993,9 @@ def test_train_uses_the_tiered_sampler_when_opponent_pool_mode_is_tiered(tmp_pat
     calls = []
     real_sampler = train_module._sample_tiered_pool_opponent
 
-    def spy(pool, rng):
+    def spy(pool, rng, **kwargs):
         calls.append(pool)
-        return real_sampler(pool, rng)
+        return real_sampler(pool, rng, **kwargs)
 
     monkeypatch.setattr(train_module, "_sample_tiered_pool_opponent", spy)
     monkeypatch.setattr(
@@ -1020,6 +1020,101 @@ def test_train_uses_the_tiered_sampler_when_opponent_pool_mode_is_tiered(tmp_pat
 
     assert len(calls) == 3  # once per game
     assert all(p is pool for p in calls)
+
+
+@pytest.mark.parametrize("self_share", [0.75, 0.25])
+def test_sample_tiered_pool_opponent_honors_a_custom_self_share(self_share: float):
+    pool = OpponentPool()
+    for _ in range(5):
+        pool.add(_small_network())
+    rng = random.Random(4)
+
+    draws = [train_module._sample_tiered_pool_opponent(pool, rng, self_share=self_share) for _ in range(4000)]
+    observed = sum(d is None for d in draws) / len(draws)
+
+    assert observed == pytest.approx(self_share, abs=0.03)
+    assert {type(d) for d in draws if d is not None} == {PolicyOpponent}
+
+
+def test_sample_tiered_pool_opponent_default_self_share_keeps_the_v41_draw_sequence():
+    pool = OpponentPool()
+    for _ in range(5):
+        pool.add(_small_network())
+
+    default_draws = [
+        train_module._sample_tiered_pool_opponent(pool, rng) is None
+        for rng in [random.Random(7)]
+        for _ in range(200)
+    ]
+    explicit_draws = [
+        train_module._sample_tiered_pool_opponent(pool, rng, self_share=0.5) is None
+        for rng in [random.Random(7)]
+        for _ in range(200)
+    ]
+
+    assert train_module.TIERED_SELF_SHARE == 0.5
+    assert default_draws == explicit_draws
+
+
+def test_train_forwards_opponent_pool_self_share_to_the_tiered_sampler(tmp_path: Path, monkeypatch):
+    seen_shares = []
+    real_sampler = train_module._sample_tiered_pool_opponent
+
+    def spy(pool, rng, **kwargs):
+        seen_shares.append(kwargs.get("self_share"))
+        return real_sampler(pool, rng, **kwargs)
+
+    monkeypatch.setattr(train_module, "_sample_tiered_pool_opponent", spy)
+    pool = OpponentPool()
+    pool.add(_small_network())
+
+    train(
+        _small_network(),
+        iterations=1,
+        games_per_iteration=2,
+        opponent_pool=pool,
+        opponent_pool_mode="tiered",
+        opponent_pool_self_share=0.75,
+        rng=random.Random(20),
+        checkpoint_dir=tmp_path / "checkpoints",
+        checkpoint_every=100,
+        metrics_path=tmp_path / "metrics.csv",
+    )
+
+    assert seen_shares == [0.75, 0.75]
+
+
+@pytest.mark.parametrize("bad_share", [-0.1, 1.1])
+def test_train_rejects_an_out_of_range_opponent_pool_self_share(tmp_path: Path, bad_share: float):
+    with pytest.raises(ValueError, match="opponent_pool_self_share"):
+        train(
+            _small_network(),
+            iterations=1,
+            games_per_iteration=1,
+            opponent_pool=OpponentPool(),
+            opponent_pool_mode="tiered",
+            opponent_pool_self_share=bad_share,
+            rng=random.Random(21),
+            checkpoint_dir=tmp_path / "checkpoints",
+            checkpoint_every=100,
+            metrics_path=tmp_path / "metrics.csv",
+        )
+
+
+def test_train_rejects_a_custom_self_share_outside_tiered_mode(tmp_path: Path):
+    with pytest.raises(ValueError, match="tiered"):
+        train(
+            _small_network(),
+            iterations=1,
+            games_per_iteration=1,
+            opponent_pool=OpponentPool(),
+            opponent_pool_mode="legacy",
+            opponent_pool_self_share=0.75,
+            rng=random.Random(22),
+            checkpoint_dir=tmp_path / "checkpoints",
+            checkpoint_every=100,
+            metrics_path=tmp_path / "metrics.csv",
+        )
 
 
 def test_train_rejects_an_unknown_opponent_pool_mode(tmp_path: Path):
@@ -1221,6 +1316,55 @@ def test_cli_opponent_pool_mode_defaults_to_legacy(tmp_path: Path, monkeypatch):
     train_module._main()
 
     assert seen_modes == ["legacy"]
+
+
+def _stub_train_capturing(seen: list, key: str):
+    stub_metrics = train_module.IterationMetrics(
+        iteration=1, games=1, mean_return=0.0, policy_loss=0.0, value_loss=0.0, mean_entropy=0.0, learning_rate=0.0
+    )
+
+    def stub_train(*args, **kwargs):
+        seen.append(kwargs[key])
+        return [stub_metrics]
+
+    return stub_train
+
+
+def test_cli_opponent_pool_self_share_is_forwarded_to_train(tmp_path: Path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(train_module, "train", _stub_train_capturing(seen, "opponent_pool_self_share"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train.py",
+            "--checkpoint-dir",
+            str(tmp_path / "checkpoints"),
+            "--opponent-pool",
+            "--opponent-pool-mode",
+            "tiered",
+            "--opponent-pool-self-share",
+            "0.25",
+        ],
+    )
+
+    train_module._main()
+
+    assert seen == [0.25]
+
+
+def test_cli_opponent_pool_self_share_defaults_to_the_v41_half(tmp_path: Path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(train_module, "train", _stub_train_capturing(seen, "opponent_pool_self_share"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train.py", "--checkpoint-dir", str(tmp_path / "checkpoints"), "--opponent-pool", "--opponent-pool-mode", "tiered"],
+    )
+
+    train_module._main()
+
+    assert seen == [0.5]
 
 
 def test_cli_opponent_pool_seed_preloads_the_pool_before_training_starts(tmp_path: Path, monkeypatch):

@@ -9,9 +9,10 @@ RECENT_TIER_SIZE = 3
 """How many of the newest snapshots form the "recent" tier."""
 
 TIER_WEIGHTS = (0.10, 0.15, 0.25)
-"""(early, middle, recent) shares of *all* games in tiered mode -- together the 50%
-past-pool half; the other 50% is the live network itself (see
-`training.train._sample_tiered_pool_opponent`). Only their ratio matters here:
+"""(early, middle, recent) shares of *all* games in tiered mode at the default 50%
+live-self share -- together the 50% past-pool half (see
+`training.train._sample_tiered_pool_opponent`; a different `--opponent-pool-self-share`
+rescales the past-pool half but keeps these proportions). Only their ratio matters here:
 `OpponentPool.sample_tiered` renormalizes over whichever tiers are non-empty."""
 
 

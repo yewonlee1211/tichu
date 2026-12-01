@@ -373,22 +373,36 @@ def _sample_pool_mix_opponent(opponent_pool: OpponentPool, rng: random.Random) -
 
 
 TIERED_SELF_SHARE = 0.5
-"""Share of tiered-mode games where team1 is the live network itself (a mirror game);
-the rest draw a past snapshot via `OpponentPool.sample_tiered`."""
+"""Default share of tiered-mode games where team1 is the live network itself (a
+mirror game); the rest draw a past snapshot via `OpponentPool.sample_tiered`. This
+is the v4.1 setting; `train(opponent_pool_self_share=...)` /
+`--opponent-pool-self-share` override it (v4.2 self-share experiment)."""
 
 OPPONENT_POOL_MODES = ("legacy", "tiered")
 
 
-def _sample_tiered_pool_opponent(opponent_pool: OpponentPool, rng: random.Random) -> PolicyOpponent | None:
+def _sample_tiered_pool_opponent(
+    opponent_pool: OpponentPool, rng: random.Random, self_share: float = TIERED_SELF_SHARE
+) -> PolicyOpponent | None:
     """Picks one game's team1 opponent in tiered mode: `None` (= the live, current
     network plays team1 too, i.e. an ordinary mirror game whose 4 seats all feed the
-    loss) with probability `TIERED_SELF_SHARE`, otherwise a past snapshot drawn by
-    tier (recent/middle/early, see `OpponentPool.sample_tiered`). No heuristic agents
-    -- those stay evaluation-only. While the pool is still empty every game is a
+    loss) with probability `self_share`, otherwise a past snapshot drawn by tier
+    (recent/middle/early, see `OpponentPool.sample_tiered`). No heuristic agents --
+    those stay evaluation-only. While the pool is still empty every game is a
     mirror game."""
-    if len(opponent_pool) == 0 or rng.random() < TIERED_SELF_SHARE:
+    if len(opponent_pool) == 0 or rng.random() < self_share:
         return None
     return PolicyOpponent(opponent_pool.sample_tiered(rng), rng)
+
+
+def _make_pool_sampler(
+    opponent_pool_mode: str, self_share: float
+) -> Callable[[OpponentPool, random.Random], object | None]:
+    """The per-game team1 sampler for `opponent_pool_mode`. Looks the sampler
+    functions up at call time so tests can monkeypatch them on this module."""
+    if opponent_pool_mode == "tiered":
+        return lambda pool, rng: _sample_tiered_pool_opponent(pool, rng, self_share=self_share)
+    return _sample_pool_mix_opponent
 
 
 def _restore_opponent_pool(
@@ -423,6 +437,7 @@ def train(
     opponent: object | None = None,
     opponent_pool: OpponentPool | None = None,
     opponent_pool_mode: str = "legacy",
+    opponent_pool_self_share: float = TIERED_SELF_SHARE,
     ppo_epochs: int | None = None,
     clip_epsilon: float = DEFAULT_CLIP_EPSILON,
     self_play_workers: int = 1,
@@ -476,7 +491,9 @@ def train(
     `"legacy"` (the default) is the equal-weight pool/heuristic mix above;
     `"tiered"` (v4.1) is the live network itself 50% of games and a past snapshot
     the other 50%, drawn by recency tier with no heuristic agents (see
-    `_sample_tiered_pool_opponent`). On resume, either mode re-adds the run's own
+    `_sample_tiered_pool_opponent`). `opponent_pool_self_share` (tiered mode only,
+    within [0, 1]) replaces that 50% live-self share; the past-pool remainder keeps
+    the same tier proportions. On resume, either mode re-adds the run's own
     earlier `checkpoint_*.pt` files to `opponent_pool` (see `_restore_opponent_pool`),
     since the pool itself isn't part of `training_state_*.pt`.
 
@@ -524,7 +541,11 @@ def train(
         raise ValueError("match_discount must be within (0, 1]")
     if opponent_pool_mode not in OPPONENT_POOL_MODES:
         raise ValueError(f"opponent_pool_mode must be one of {OPPONENT_POOL_MODES}, got {opponent_pool_mode!r}")
-    pool_sampler = _sample_tiered_pool_opponent if opponent_pool_mode == "tiered" else _sample_pool_mix_opponent
+    if not 0.0 <= opponent_pool_self_share <= 1.0:
+        raise ValueError(f"opponent_pool_self_share must be within [0, 1], got {opponent_pool_self_share}")
+    if opponent_pool_mode != "tiered" and opponent_pool_self_share != TIERED_SELF_SHARE:
+        raise ValueError("opponent_pool_self_share only applies to opponent_pool_mode='tiered'")
+    pool_sampler = _make_pool_sampler(opponent_pool_mode, opponent_pool_self_share)
     rng = rng if rng is not None else random.Random()
 
     resumed_state = None
@@ -776,6 +797,13 @@ def _main() -> None:
         "(recent 3 snapshots 25%%, middle 15%%, early 10%%), no heuristics.",
     )
     parser.add_argument(
+        "--opponent-pool-self-share",
+        type=float,
+        default=TIERED_SELF_SHARE,
+        help="With --opponent-pool-mode tiered: share of games where team1 is the live self "
+        "(default %(default)s); the rest is the past pool with the same tier proportions.",
+    )
+    parser.add_argument(
         "--ppo-epochs",
         type=int,
         default=None,
@@ -894,6 +922,7 @@ def _main() -> None:
         opponent=opponent,
         opponent_pool=opponent_pool,
         opponent_pool_mode=args.opponent_pool_mode,
+        opponent_pool_self_share=args.opponent_pool_self_share,
         ppo_epochs=args.ppo_epochs,
         clip_epsilon=args.clip_epsilon,
         self_play_workers=args.self_play_workers,
