@@ -12,6 +12,7 @@ ai/checkpoints/
 ai/**/*.log
 ai/game_logs/
 ai/export/.env
+ai/learning/
 
 # Server DB config (see packages/server/.env.example) + generated migrations
 # scaffold state that's local-only until Phase 2 decides the real schema
