@@ -31,6 +31,8 @@ pnpm -w lint
 pnpm test:e2e          # Playwright -- see "E2E" below before running this cold
 ```
 
+**Shell hook restrictions** (`.claude/settings.json` PreToolUse, hard-blocks the call): in Bash/PowerShell, `ls`, `dir`, `gci`/`Get-ChildItem`, `cat`, `type`, `gc`/`Get-Content`, `find` are rejected when they start a command or follow `;` `&` `|` or a newline. Use Glob/Grep/Read instead — for background-task output files, use Read (with `offset`/`limit`) or `tail -n N <file>` / `grep`, never `cat`. Multi-line `node -e`/heredoc scripts trip the same check if any line starts with one of those words, so write longer scripts to a scratchpad file and run that. A separate hook blocks main-thread Read of more than 900 lines without `offset`/`limit`.
+
 Coverage doesn't reliably propagate through `pnpm -w test -- --coverage`; run it per package instead:
 
 ```bash

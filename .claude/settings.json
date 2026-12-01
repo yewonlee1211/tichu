@@ -29,6 +29,17 @@
     ]
   },
   "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"require(require('path').join(process.env.CLAUDE_PROJECT_DIR||process.cwd(),'.claude','hooks','resume-cost-guard.cjs'))\""
+          }
+        ],
+        "description": "Block once when resuming a >150k-context session after >55 min idle (cache expired); re-sending within 10 min goes through"
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash|PowerShell",
